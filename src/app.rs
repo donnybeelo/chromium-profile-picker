@@ -1,322 +1,388 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::time::Duration;
 
-use anyhow::Result;
-use eframe::{egui, egui::Vec2};
-use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind};
+use gpui::{
+    div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px, BoxShadow, ClipboardItem,
+    Context, Decorations, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, ObjectFit,
+    ScrollHandle, Window,
+};
 
-
-use crate::avatars::load_avatar_texture;
+use crate::avatars::ensure_avatar_png;
 use crate::browser::BrowserConfig;
 use crate::constants::*;
-use crate::models::{AvatarImage, Profile, ProfileView};
+use crate::models::{Profile, ProfileView};
 use crate::process::launch;
-use crate::ui::{header, profile_card};
+use crate::profiles::initials;
 
 pub(crate) struct App {
     pub(crate) url: Option<String>,
     pub(crate) profiles: Vec<ProfileView>,
-    pub(crate) avatars: HashMap<String, AvatarImage>,
     pub(crate) browser_bin: String,
     pub(crate) title: String,
     pub(crate) error: Option<String>,
-    pub(crate) copy_time: Option<Instant>,
-    pub(crate) copy_pos: Option<egui::Pos2>,
+    pub(crate) copied: bool,
+    pub(crate) focus: FocusHandle,
+    pub(crate) url_scroll: ScrollHandle,
 }
 
 impl App {
-    pub(crate) fn new(url: Option<String>, profiles: Vec<Profile>, browser: BrowserConfig) -> Result<Self> {
-        let mut views = Vec::with_capacity(profiles.len());
+    pub(crate) fn new(
+        url: Option<String>,
+        profiles: Vec<Profile>,
+        browser: BrowserConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let config_dir = browser.config_dir_path();
-
-        for profile in profiles {
-            let avatar_path = if profile.is_using_custom_avatar {
-                profile
+        let profiles = profiles
+            .into_iter()
+            .map(|profile| {
+                let custom = profile
                     .custom_avatar_picture_file_name
                     .as_ref()
-                    .and_then(|name| {
-                        let path = config_dir.join(&profile.directory).join(name);
-                        if path.is_file() {
-                            Some(path)
-                        } else {
-                            None
-                        }
-                    })
-            } else {
-                None
-            };
+                    .filter(|_| profile.is_using_custom_avatar)
+                    .map(|name| config_dir.join(&profile.directory).join(name))
+                    .filter(|path| path.is_file());
+                let avatar_path = custom.or_else(|| {
+                    profile.avatar_url.as_deref().and_then(ensure_avatar_png)
+                });
+                ProfileView {
+                    profile,
+                    avatar_path,
+                }
+            })
+            .collect();
 
-            views.push(ProfileView {
-                profile,
-                avatar_path,
-            });
-        }
+        let title = format!("{} — Profile Picker", browser.name);
+        window.set_window_title(&title);
 
-        Ok(Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+
+        Self {
             url,
-            profiles: views,
-            avatars: HashMap::new(),
-            title: format!("{} — Profile Picker", browser.name),
+            profiles,
             browser_bin: browser.binary,
+            title,
             error: None,
-            copy_time: None,
-            copy_pos: None,
-        })
+            copied: false,
+            focus,
+            url_scroll: ScrollHandle::new(),
+        }
     }
 
-    pub(crate) fn into_running(mut self, cc: &eframe::CreationContext<'_>) -> Self {
-        let theme = match dark_light::detect() {
-            Ok(dark_light::Mode::Dark) | Err(_) => egui::Theme::Dark,
-            Ok(_) => egui::Theme::Light,
-        };
-        cc.egui_ctx.set_theme(theme);
+    pub(crate) fn column_count(count: usize) -> usize {
+        let rows = count.div_ceil(MAX_COLUMNS).max(1);
+        count.div_ceil(rows).max(1)
+    }
 
-        for profile in &self.profiles {
-            if let Some(path) = self.avatar_path_for(profile) {
-                let key = path.to_string_lossy().to_string();
-                if !self.avatars.contains_key(&key) {
-                    if let Ok(img) = load_avatar_texture(&cc.egui_ctx, &path) {
-                        self.avatars.insert(key, img);
-                    }
+    pub(crate) fn window_width(count: usize) -> f32 {
+        let cols = Self::column_count(count);
+        let cards = cols as f32 * CARD_WIDTH + (cols - 1) as f32 * GAP;
+        2.0 * (WINDOW_SHADOW + PANEL_PADDING) + cards.max(MIN_CONTENT_WIDTH)
+    }
+
+    pub(crate) fn window_height(count: usize) -> f32 {
+        let rows = count.div_ceil(Self::column_count(count));
+        2.0 * (WINDOW_SHADOW + PANEL_PADDING) + HEADER_HEIGHT + rows as f32 * (CARD_HEIGHT + GAP)
+    }
+
+    fn launch_profile(&mut self, profile_dir: &str, cx: &mut Context<Self>) {
+        match launch(&self.browser_bin, self.url.as_deref(), profile_dir) {
+            Ok(_) => cx.quit(),
+            Err(err) => {
+                self.error = Some(format!("Could not launch browser: {err:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn copy_url(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.url.clone() else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.copied = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            this.update(cx, |this, cx| {
+                this.copied = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => cx.quit(),
+            key => {
+                let Ok(n) = key.parse::<usize>() else { return };
+                let index = if n == 0 { 9 } else { n - 1 };
+                if let Some(view) = self.profiles.get(index) {
+                    let dir = view.profile.directory.clone();
+                    self.launch_profile(&dir, cx);
                 }
             }
         }
-        self
     }
 
-    pub(crate) fn window_width(&self) -> f32 {
-        let cols = self.column_count();
-        let gaps = cols.saturating_sub(1) as f32 * CARD_MARGIN_X;
-        2.0 * PANEL_INNER_PADDING + std::cmp::max(cols, 2.0 as usize) as f32 * CARD_WIDTH + gaps
+    fn header(&self, pal: &Palette, cx: &Context<Self>) -> impl IntoElement {
+        let close_hover = pal.surface_active;
+        let scrolled = -self.url_scroll.offset().x;
+        let max_scroll = self.url_scroll.max_offset().x;
+        let drag_area = div()
+            .id("drag-area")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+
+        let drag_area = match &self.url {
+            Some(url) => drag_area.child(
+                div()
+                    .id("url")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(pal.surface)
+                    .text_sm()
+                    .text_color(if self.copied { pal.accent } else { pal.text })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("url-text")
+                                    .w_full()
+                                    .flex()
+                                    .whitespace_nowrap()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.url_scroll)
+                                    .child(div().flex_none().child(if self.copied {
+                                        "Copied to clipboard".to_string()
+                                    } else {
+                                        url.clone()
+                                    })),
+                            )
+                            .when(scrolled > px(0.), |d| d.child(fade(pal, true)))
+                            .when(scrolled < max_scroll, |d| d.child(fade(pal, false))),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| this.copy_url(cx)),
+                    ),
+            ),
+            None => drag_area
+                .justify_center()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.title.clone()),
+        };
+
+        div()
+            .h(px(HEADER_HEIGHT))
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(self.url.is_none(), |header| {
+                header.child(div().flex_none().size(px(HEADER_HEIGHT)))
+            })
+            .child(drag_area)
+            .child(
+                div()
+                    .id("close")
+                    .size(px(HEADER_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(pal.surface)
+                    .text_color(pal.muted_text)
+                    .hover(move |s| s.bg(close_hover))
+                    .child("✕")
+                    .on_click(|_, _, cx| cx.quit()),
+            )
     }
 
-    pub(crate) fn window_height(&self) -> f32 {
-        let rows = ((self.profiles.len() as f32) / self.column_count() as f32).ceil() as usize;
-        let header = HEADER_HEIGHT;
-        let grid = rows as f32 * CARD_HEIGHT + rows.saturating_sub(1) as f32 * PROFILE_ROW_GAP;
-        2.0 * PANEL_INNER_PADDING + header + CONTENT_GAP + grid
-    }
+    fn card(
+        &self,
+        index: usize,
+        view: &ProfileView,
+        pal: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let dir = view.profile.directory.clone();
+        let (hover, active) = (pal.surface_hover, pal.surface_active);
 
-    pub(crate) fn column_count(&self) -> usize {
-        self.profiles.len().clamp(1, 4)
-    }
+        let avatar = match &view.avatar_path {
+            Some(path) => img(path.clone())
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .text_2xl()
+                .text_color(pal.muted_text)
+                .child(initials(&view.profile.name))
+                .into_any_element(),
+        };
 
-    pub(crate) fn avatar_path_for(&self, view: &ProfileView) -> Option<PathBuf> {
-        if let Some(path) = &view.avatar_path {
-            return Some(path.clone());
-        }
-        view.profile
-            .avatar_url
-            .as_ref()
-            .and_then(|url| crate::avatars::ensure_avatar_png(url))
-    }
+        let shortcut = match index {
+            0..=8 => Some((index + 1).to_string()),
+            9 => Some("0".to_string()),
+            _ => None,
+        };
 
-    pub(crate) fn launch_profile(&mut self, profile_dir: &str) -> Result<()> {
-        let result = launch(&self.browser_bin, self.url.as_deref(), profile_dir);
-        match &result {
-            Ok(_) => self.error = None,
-            Err(err) => self.error = Some(format!("Could not launch browser: {err:#}")),
-        }
-        result
-    }
-
-    pub(crate) fn show_copy_popup(&mut self, ctx: &egui::Context) {
-        self.copy_time = Some(Instant::now());
-        self.copy_pos = ctx.input(|i| i.pointer.latest_pos());
-    }
-
-    fn profile_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let columns = self.column_count();
-        let rows = ((self.profiles.len() as f32) / columns as f32).ceil() as usize;
-
-        for row in 0..rows {
-            let start = row * columns;
-            let end = ((row + 1) * columns).min(self.profiles.len());
-            let count = end.saturating_sub(start);
-            let row_width =
-                count as f32 * CARD_WIDTH + count.saturating_sub(1) as f32 * CARD_MARGIN_X;
-
-            ui.horizontal_centered(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(row_width, CARD_HEIGHT),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(CARD_MARGIN_X, 0.0);
-                            for idx in start..end {
-                                let (card_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(CARD_WIDTH, CARD_HEIGHT),
-                                    Sense::hover(),
-                                );
-
-                                let view = &self.profiles[idx];
-                                let path = self.avatar_path_for(view);
-                                let avatar = path.as_ref().and_then(|p| {
-                                    self.avatars.get(&p.to_string_lossy().to_string())
-                                });
-                                let response =
-                                    profile_card(ui, card_rect, &view.profile, idx, avatar);
-                                if response.clicked() {
-                                    let dir = view.profile.directory.clone();
-                                    let _ = self.launch_profile(&dir);
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            }
-                        },
-                    );
-                })
-            });
-            if row + 1 < rows {
-                ui.add_space(PROFILE_ROW_GAP);
-            }
-        }
+        div()
+            .id(("profile", index))
+            .w(px(CARD_WIDTH))
+            .h(px(CARD_HEIGHT))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_2()
+            .rounded_xl()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(active))
+            .on_click(cx.listener(move |this, _, _, cx| this.launch_profile(&dir, cx)))
+            .child(
+                div()
+                    .relative()
+                    .size(px(AVATAR_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(pal.surface)
+                    .child(avatar)
+                    .children(shortcut.map(|label| {
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .size(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(pal.panel_bg)
+                            .border_1()
+                            .border_color(pal.panel_border)
+                            .text_xs()
+                            .text_color(pal.muted_text)
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_sm()
+                    .truncate()
+                    .child(view.profile.name.clone()),
+            )
     }
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::TRANSPARENT.to_array()
+fn fade(pal: &Palette, left: bool) -> impl IntoElement {
+    let solid = Hsla::from(pal.surface);
+    let clear = Hsla { a: 0., ..solid };
+    let (from, to) = if left { (solid, clear) } else { (clear, solid) };
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(24.))
+        .map(|d| if left { d.left_0() } else { d.right_0() })
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(from, 0.),
+            linear_color_stop(to, 1.),
+        ))
+}
+
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette(window.appearance());
+        let columns = Self::column_count(self.profiles.len());
+        let decorations = window.window_decorations();
+        let (rounding, shadow) = (px(WINDOW_ROUNDING), px(WINDOW_SHADOW));
+        window.set_client_inset(shadow);
+
+        let panel = div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .p(px(PANEL_PADDING))
+            .bg(pal.panel_bg)
+            .text_color(pal.text)
+            .child(self.header(&pal, cx))
+            .children(self.profiles.chunks(columns).enumerate().map(|(row, chunk)| {
+                div()
+                    .flex()
+                    .justify_center()
+                    .gap(px(GAP))
+                    .children(chunk.iter().enumerate().map(|(i, view)| {
+                        self.card(row * columns + i, view, &pal, cx)
+                    }))
+            }))
+            .children(
+                self.error
+                    .clone()
+                    .map(|err| div().text_sm().text_color(pal.error_text).child(err)),
+            );
+
+        div().size_full().map(|root| match decorations {
+            Decorations::Server => root.child(panel),
+            Decorations::Client { tiling } => root
+                .when(!tiling.top, |d| d.pt(shadow))
+                .when(!tiling.bottom, |d| d.pb(shadow))
+                .when(!tiling.left, |d| d.pl(shadow))
+                .when(!tiling.right, |d| d.pr(shadow))
+                .child(
+                    panel
+                        .border_color(pal.panel_border)
+                        .when(!(tiling.top || tiling.left), |d| d.rounded_tl(rounding))
+                        .when(!(tiling.top || tiling.right), |d| d.rounded_tr(rounding))
+                        .when(!(tiling.bottom || tiling.left), |d| d.rounded_bl(rounding))
+                        .when(!(tiling.bottom || tiling.right), |d| d.rounded_br(rounding))
+                        .when(!tiling.top, |d| d.border_t_1())
+                        .when(!tiling.bottom, |d| d.border_b_1())
+                        .when(!tiling.left, |d| d.border_l_1())
+                        .when(!tiling.right, |d| d.border_r_1())
+                        .when(!tiling.is_tiled(), |d| {
+                            d.shadow(vec![BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., 0.4))
+                                .blur_radius(shadow / 2.)])
+                        }),
+                ),
+        })
     }
+}
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let pal = palette(ctx);
-        ctx.set_visuals(egui::Visuals {
-            panel_fill: WINDOW_BG,
-            window_fill: WINDOW_BG,
-            override_text_color: Some(pal.muted_text),
-            ..ctx.theme().default_visuals()
-        });
-        ctx.request_repaint();
+#[cfg(test)]
+mod tests {
+    use super::App;
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-
-        let pressed = [
-            (egui::Key::Num1, 0usize),
-            (egui::Key::Num2, 1),
-            (egui::Key::Num3, 2),
-            (egui::Key::Num4, 3),
-            (egui::Key::Num5, 4),
-            (egui::Key::Num6, 5),
-            (egui::Key::Num7, 6),
-            (egui::Key::Num8, 7),
-            (egui::Key::Num9, 8),
-            (egui::Key::Num0, 9),
-        ];
-        for (key, idx) in pressed {
-            if ctx.input(|i| i.key_pressed(key)) && idx < self.profiles.len() {
-                let dir = self.profiles[idx].profile.directory.clone();
-                let _ = self.launch_profile(&dir);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                break;
-            }
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
-            .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                let painter = ui.painter();
-
-                if cfg!(not(target_os = "windows")) {
-                    painter.rect_filled(panel_rect, CornerRadius::same(30), pal.panel_bg);
-                    painter.rect_stroke(
-                        panel_rect,
-                        CornerRadius::same(30),
-                        Stroke::new(1.0, pal.panel_border),
-                        StrokeKind::Inside,
-                    );
-                } else {
-                    painter.rect_filled(panel_rect, 0.0, pal.panel_bg);
-                    painter.rect_stroke(
-                        panel_rect,
-                        0.0,
-                        Stroke::new(1.0, pal.panel_border),
-                        StrokeKind::Inside,
-                    );
-                }
-
-                let url = self.url.clone();
-                ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(panel_rect.shrink(PANEL_INNER_PADDING)),
-                    |ui| {
-                        ui.vertical(|ui| {
-                            header(ui, ctx, url.as_deref(), self);
-                            ui.add_space(8.0);
-                            self.profile_grid(ui, ctx);
-                            if let Some(err) = &self.error {
-                                ui.add_space(12.0);
-                                ui.label(
-                                    egui::RichText::new(err)
-                                        .color(pal.error_text),
-                                );
-                            }
-                        });
-                    },
-                );
-
-                // Render copy popup if recently copied
-                if let Some(copy_time) = self.copy_time {
-                    let elapsed = copy_time.elapsed().as_secs_f32();
-                    const OPAQUE_DURATION: f32 = 0.9;
-                    const FADE_DURATION: f32 = 0.1;
-                    const TOTAL_DURATION: f32 = OPAQUE_DURATION + FADE_DURATION;
-                    
-                    if elapsed < TOTAL_DURATION {
-                        let alpha = if elapsed < OPAQUE_DURATION {
-                            1.0
-                        } else {
-                            ((TOTAL_DURATION - elapsed) / FADE_DURATION).clamp(0.0, 1.0)
-                        };
-                        
-                        const TOAST_WIDTH: f32 = 120.0;
-                        const TOAST_HEIGHT: f32 = 40.0;
-                        const OFFSET: f32 = 15.0;
-                        
-                        let mut toast_x = self.copy_pos.map_or(
-                            (panel_rect.right() - TOAST_WIDTH - 12.0).min(panel_rect.right() - TOAST_WIDTH - 2.0),
-                            |pos| pos.x + OFFSET,
-                        );
-                        toast_x = toast_x.clamp(panel_rect.left(), panel_rect.right() - TOAST_WIDTH - 2.0);
-                        
-                        let toast_y = self.copy_pos.map_or(
-                            panel_rect.top() + 12.0,
-                            |pos| pos.y + OFFSET,
-                        );
-                        
-                        let toast_rect = egui::Rect::from_min_size(
-                            egui::Pos2::new(toast_x, toast_y),
-                            egui::Vec2::new(TOAST_WIDTH, TOAST_HEIGHT),
-                        );
-                        
-                        let painter = ui.painter();
-                        let al = (alpha * 255.0) as u8;
-                        painter.rect_filled(toast_rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(50, 50, 50, al));
-                        painter.rect_stroke(toast_rect, CornerRadius::same(12), 
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(100, 100, 100, (alpha * 100.0) as u8)), 
-                            StrokeKind::Outside);
-                        
-                        let icon_center = egui::Pos2::new(toast_rect.left() + 20.0, toast_rect.center().y);
-                        let stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, al));
-                        
-                        let back_rect = egui::Rect::from_center_size(icon_center + egui::Vec2::new(-1.0, 1.0), egui::Vec2::splat(8.0));
-                        painter.rect_stroke(back_rect, CornerRadius::same(1), stroke, StrokeKind::Outside);
-                        
-                        let front_rect = egui::Rect::from_center_size(icon_center + egui::Vec2::new(1.0, -1.0), egui::Vec2::splat(8.0));
-                        painter.line_segment([front_rect.left_top(), front_rect.right_top()], stroke);
-                        painter.line_segment([front_rect.right_top(), front_rect.right_bottom()], stroke);
-                        
-                        painter.text(egui::Pos2::new(toast_rect.center().x + 12.0, toast_rect.center().y),
-                            egui::Align2::CENTER_CENTER, "Copied!", egui::FontId::proportional(13.0), Color32::from_rgba_unmultiplied(255, 255, 255, al));
-                        
-                        ctx.request_repaint();
-                    } else {
-                        self.copy_time = None;
-                        self.copy_pos = None;
-                    }
-                }
-            });
+    #[test]
+    fn columns_balance_rows() {
+        let cols = [1, 2, 4, 5, 6, 7, 8, 9].map(App::column_count);
+        assert_eq!(cols, [1, 2, 4, 3, 3, 4, 4, 3]);
     }
 }

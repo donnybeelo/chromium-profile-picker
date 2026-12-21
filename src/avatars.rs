@@ -1,8 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use eframe::egui;
+use anyhow::Result;
 use sha1::{Digest, Sha1};
 
 use crate::config::app_cache_dir;
@@ -146,25 +145,4 @@ pub(crate) fn ensure_avatar_png(avatar_url: &str) -> Option<PathBuf> {
         return Some(out);
     }
     None
-}
-
-pub(crate) fn load_avatar_texture(
-    ctx: &egui::Context,
-    path: &Path,
-) -> Result<crate::models::AvatarImage> {
-    let bytes = fs::read(path).with_context(|| format!("reading avatar {path:?}"))?;
-    let image =
-        image::load_from_memory(&bytes).with_context(|| format!("decoding image {path:?}"))?;
-    let rgba = image.to_rgba8();
-    let size = egui::Vec2::new(rgba.width() as f32, rgba.height() as f32);
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    );
-    let texture = ctx.load_texture(
-        path.to_string_lossy(),
-        color_image,
-        egui::TextureOptions::LINEAR,
-    );
-    Ok(crate::models::AvatarImage { texture, size })
 }
