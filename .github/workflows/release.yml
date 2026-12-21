@@ -34,6 +34,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev
+
       - name: Build
         shell: bash
         run: |
