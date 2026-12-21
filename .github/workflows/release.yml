@@ -35,7 +35,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libwayland-dev
 
       - name: Build
         shell: bash
