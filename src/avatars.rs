@@ -146,3 +146,10 @@ pub(crate) fn ensure_avatar_png(avatar_url: &str) -> Option<PathBuf> {
     }
     None
 }
+
+pub(crate) fn load_avatar_texture(ctx: &egui::Context, path: &Path) -> Result<egui::TextureHandle> {
+    let rgba = image::load_from_memory_with_format(&fs::read(path)?, image::ImageFormat::Png)?.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+    Ok(ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR))
+}

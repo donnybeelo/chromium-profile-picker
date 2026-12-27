@@ -1,37 +1,33 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui::{
-    div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px, BoxShadow, ClipboardItem,
-    Context, Decorations, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, ObjectFit,
-    ScrollHandle, Window,
+use eframe::egui;
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, Vec2,
 };
 
-use crate::avatars::ensure_avatar_png;
+use crate::avatars::{ensure_avatar_png, load_avatar_texture};
 use crate::browser::BrowserConfig;
 use crate::constants::*;
 use crate::models::{Profile, ProfileView};
 use crate::process::launch;
 use crate::profiles::initials;
 
+const COPIED_FOR: Duration = Duration::from_secs(1);
+
 pub(crate) struct App {
     pub(crate) url: Option<String>,
     pub(crate) profiles: Vec<ProfileView>,
+    pub(crate) avatars: Vec<Option<TextureHandle>>,
     pub(crate) browser_bin: String,
     pub(crate) title: String,
     pub(crate) error: Option<String>,
-    pub(crate) copied: bool,
-    pub(crate) focus: FocusHandle,
-    pub(crate) url_scroll: ScrollHandle,
+    pub(crate) copied_at: Option<Instant>,
+    pub(crate) dark: bool,
 }
 
 impl App {
-    pub(crate) fn new(
-        url: Option<String>,
-        profiles: Vec<Profile>,
-        browser: BrowserConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub(crate) fn new(url: Option<String>, profiles: Vec<Profile>, browser: BrowserConfig) -> Self {
         let config_dir = browser.config_dir_path();
         let profiles = profiles
             .into_iter()
@@ -42,9 +38,8 @@ impl App {
                     .filter(|_| profile.is_using_custom_avatar)
                     .map(|name| config_dir.join(&profile.directory).join(name))
                     .filter(|path| path.is_file());
-                let avatar_path = custom.or_else(|| {
-                    profile.avatar_url.as_deref().and_then(ensure_avatar_png)
-                });
+                let avatar_path = custom
+                    .or_else(|| profile.avatar_url.as_deref().and_then(ensure_avatar_png));
                 ProfileView {
                     profile,
                     avatar_path,
@@ -52,25 +47,46 @@ impl App {
             })
             .collect();
 
-        let title = format!("{} — Profile Picker", browser.name);
-        window.set_window_title(&title);
-
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-            .detach();
-        cx.on_next_frame(window, |_, _, cx| cx.notify());
-
         Self {
             url,
             profiles,
+            avatars: Vec::new(),
+            title: format!("{} — Profile Picker", browser.name),
             browser_bin: browser.binary,
-            title,
             error: None,
-            copied: false,
-            focus,
-            url_scroll: ScrollHandle::new(),
+            copied_at: None,
+            dark: false,
         }
+    }
+
+    pub(crate) fn into_running(
+        mut self,
+        cc: &eframe::CreationContext<'_>,
+        font: Option<Vec<u8>>,
+        prefers_dark: Option<bool>,
+    ) -> Self {
+        let ctx = &cc.egui_ctx;
+        if let Some(font) = font {
+            let mut fonts = egui::FontDefinitions::empty();
+            fonts
+                .font_data
+                .insert("ui".into(), egui::FontData::from_owned(font).into());
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.insert(family, vec!["ui".into()]);
+            }
+            ctx.set_fonts(fonts);
+        }
+
+        self.dark = prefers_dark.unwrap_or(ctx.theme() == egui::Theme::Dark);
+        self.avatars = self
+            .profiles
+            .iter()
+            .map(|view| {
+                let path = view.avatar_path.as_ref()?;
+                load_avatar_texture(ctx, path).ok()
+            })
+            .collect();
+        self
     }
 
     pub(crate) fn column_count(count: usize) -> usize {
@@ -81,298 +97,266 @@ impl App {
     pub(crate) fn window_width(count: usize) -> f32 {
         let cols = Self::column_count(count);
         let cards = cols as f32 * CARD_WIDTH + (cols - 1) as f32 * GAP;
-        2.0 * (WINDOW_SHADOW + PANEL_PADDING) + cards.max(MIN_CONTENT_WIDTH)
+        2.0 * PANEL_PADDING + cards.max(MIN_CONTENT_WIDTH)
     }
 
     pub(crate) fn window_height(count: usize) -> f32 {
         let rows = count.div_ceil(Self::column_count(count));
-        2.0 * (WINDOW_SHADOW + PANEL_PADDING) + HEADER_HEIGHT + rows as f32 * (CARD_HEIGHT + GAP)
+        2.0 * PANEL_PADDING + HEADER_HEIGHT + rows as f32 * (CARD_HEIGHT + GAP)
     }
 
-    fn launch_profile(&mut self, profile_dir: &str, cx: &mut Context<Self>) {
-        match launch(&self.browser_bin, self.url.as_deref(), profile_dir) {
-            Ok(_) => cx.quit(),
-            Err(err) => {
-                self.error = Some(format!("Could not launch browser: {err:#}"));
-                cx.notify();
-            }
+    fn launch_profile(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(view) = self.profiles.get(index) else { return };
+        match launch(&self.browser_bin, self.url.as_deref(), &view.profile.directory) {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(err) => self.error = Some(format!("Could not launch browser: {err:#}")),
         }
     }
 
-    fn copy_url(&mut self, cx: &mut Context<Self>) {
-        let Some(url) = self.url.clone() else { return };
-        cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.copied = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            this.update(cx, |this, cx| {
-                this.copied = false;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
+    fn header(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
+        let close_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - HEADER_HEIGHT, rect.top()),
+            Vec2::splat(HEADER_HEIGHT),
+        );
+        let drag_rect = Rect::from_min_max(rect.min, Pos2::new(close_rect.left() - 8.0, rect.bottom()));
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "escape" => cx.quit(),
-            key => {
-                let Ok(n) = key.parse::<usize>() else { return };
-                let index = if n == 0 { 9 } else { n - 1 };
-                if let Some(view) = self.profiles.get(index) {
-                    let dir = view.profile.directory.clone();
-                    self.launch_profile(&dir, cx);
+        let drag = ui.interact(drag_rect, ui.id().with("drag"), Sense::click());
+        if drag.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        match self.url.clone() {
+            Some(url) => {
+                if drag.secondary_clicked() {
+                    ui.ctx().copy_text(url.clone());
+                    self.copied_at = Some(Instant::now());
                 }
+                self.url_pill(ui, drag_rect, &url, pal);
             }
+            None => {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    &self.title,
+                    FontId::proportional(15.0),
+                    pal.text,
+                );
+            }
+        }
+
+        let close = ui.interact(close_rect, ui.id().with("close"), Sense::click());
+        let center = close_rect.center();
+        let fill = if close.hovered() { pal.surface_active } else { pal.surface };
+        ui.painter().circle_filled(center, HEADER_HEIGHT / 2.0, fill);
+        let stroke = Stroke::new(1.5_f32, pal.muted_text);
+        let d = 4.5;
+        ui.painter().line_segment([center + Vec2::new(-d, -d), center + Vec2::new(d, d)], stroke);
+        ui.painter().line_segment([center + Vec2::new(-d, d), center + Vec2::new(d, -d)], stroke);
+        if close.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
-    fn header(&self, pal: &Palette, cx: &Context<Self>) -> impl IntoElement {
-        let close_hover = pal.surface_active;
-        let scrolled = -self.url_scroll.offset().x;
-        let max_scroll = self.url_scroll.max_offset().x;
-        let drag_area = div()
-            .id("drag-area")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+    fn url_pill(&mut self, ui: &mut egui::Ui, rect: Rect, url: &str, pal: &Palette) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same((rect.height() / 2.0) as u8), pal.surface);
 
-        let drag_area = match &self.url {
-            Some(url) => drag_area.child(
-                div()
-                    .id("url")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .bg(pal.surface)
-                    .text_sm()
-                    .text_color(if self.copied { pal.accent } else { pal.text })
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .id("url-text")
-                                    .w_full()
-                                    .flex()
-                                    .whitespace_nowrap()
-                                    .overflow_x_scroll()
-                                    .track_scroll(&self.url_scroll)
-                                    .child(div().flex_none().child(if self.copied {
-                                        "Copied to clipboard".to_string()
-                                    } else {
-                                        url.clone()
-                                    })),
-                            )
-                            .when(scrolled > px(0.), |d| d.child(fade(pal, true)))
-                            .when(scrolled < max_scroll, |d| d.child(fade(pal, false))),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _, _, cx| this.copy_url(cx)),
-                    ),
-            ),
-            None => drag_area
-                .justify_center()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(self.title.clone()),
+        let copied = self
+            .copied_at
+            .is_some_and(|at| at.elapsed() < COPIED_FOR);
+        if copied {
+            ui.ctx().request_repaint_after(COPIED_FOR);
+        }
+        let (text, color) = if copied {
+            ("Copied to clipboard", pal.accent)
+        } else {
+            (url, pal.text)
         };
 
-        div()
-            .h(px(HEADER_HEIGHT))
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(self.url.is_none(), |header| {
-                header.child(div().flex_none().size(px(HEADER_HEIGHT)))
+        let text_rect = rect.shrink2(Vec2::new(16.0, 0.0));
+        let output = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("url")
+                    .auto_shrink([false; 2])
+                    .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.set_height(text_rect.height());
+                        ui.horizontal_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text).size(14.0).color(color),
+                                )
+                                .selectable(false)
+                                .sense(Sense::hover())
+                                .extend(),
+                            );
+                        });
+                    })
             })
-            .child(drag_area)
-            .child(
-                div()
-                    .id("close")
-                    .size(px(HEADER_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(pal.surface)
-                    .text_color(pal.muted_text)
-                    .hover(move |s| s.bg(close_hover))
-                    .child("✕")
-                    .on_click(|_, _, cx| cx.quit()),
-            )
+            .inner;
+
+        let offset = output.state.offset.x;
+        let max = output.content_size.x - output.inner_rect.width();
+        if offset > 0.5 {
+            fade(ui, text_rect, pal.surface, true);
+        }
+        if offset < max - 0.5 {
+            fade(ui, text_rect, pal.surface, false);
+        }
     }
 
-    fn card(
-        &self,
-        index: usize,
-        view: &ProfileView,
-        pal: &Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let dir = view.profile.directory.clone();
-        let (hover, active) = (pal.surface_hover, pal.surface_active);
-
-        let avatar = match &view.avatar_path {
-            Some(path) => img(path.clone())
-                .size_full()
-                .rounded_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => div()
-                .text_2xl()
-                .text_color(pal.muted_text)
-                .child(initials(&view.profile.name))
-                .into_any_element(),
+    fn card(&mut self, ui: &mut egui::Ui, rect: Rect, index: usize, pal: &Palette) {
+        let response = ui.interact(rect, ui.id().with(("card", index)), Sense::click());
+        let painter = ui.painter();
+        let bg = if response.is_pointer_button_down_on() {
+            pal.surface_active
+        } else if response.hovered() {
+            pal.surface_hover
+        } else {
+            Color32::TRANSPARENT
         };
+        painter.rect_filled(rect, CornerRadius::same(12), bg);
+
+        let radius = AVATAR_SIZE / 2.0;
+        let avatar = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.top() + 16.0 + radius),
+            Vec2::splat(AVATAR_SIZE),
+        );
+        let profile = &self.profiles[index].profile;
+        painter.circle_filled(avatar.center(), radius, pal.surface);
+        match &self.avatars[index] {
+            Some(texture) => {
+                let [w, h] = texture.size().map(|v| v as f32);
+                let side = w.min(h);
+                let uv = Rect::from_center_size(
+                    Pos2::new(0.5, 0.5),
+                    Vec2::new(side / w, side / h),
+                );
+                painter.add(
+                    egui::epaint::RectShape::filled(avatar, CornerRadius::same(radius as u8), Color32::WHITE)
+                        .with_texture(texture.id(), uv),
+                );
+            }
+            None => {
+                painter.text(
+                    avatar.center(),
+                    Align2::CENTER_CENTER,
+                    initials(&profile.name),
+                    FontId::proportional(28.0),
+                    pal.muted_text,
+                );
+            }
+        }
 
         let shortcut = match index {
             0..=8 => Some((index + 1).to_string()),
             9 => Some("0".to_string()),
             _ => None,
         };
+        if let Some(label) = shortcut {
+            let badge = avatar.center() + Vec2::splat(radius * std::f32::consts::FRAC_1_SQRT_2);
+            painter.circle(badge, 12.0, pal.panel_bg, Stroke::new(1.0_f32, pal.panel_border));
+            painter.text(badge, Align2::CENTER_CENTER, label, FontId::proportional(12.0), pal.muted_text);
+        }
 
-        div()
-            .id(("profile", index))
-            .w(px(CARD_WIDTH))
-            .h(px(CARD_HEIGHT))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .px_2()
-            .rounded_xl()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(active))
-            .on_click(cx.listener(move |this, _, _, cx| this.launch_profile(&dir, cx)))
-            .child(
-                div()
-                    .relative()
-                    .size(px(AVATAR_SIZE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(pal.surface)
-                    .child(avatar)
-                    .children(shortcut.map(|label| {
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .right_0()
-                            .size(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(pal.panel_bg)
-                            .border_1()
-                            .border_color(pal.panel_border)
-                            .text_xs()
-                            .text_color(pal.muted_text)
-                            .child(label)
-                    })),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_center()
-                    .text_sm()
-                    .truncate()
-                    .child(view.profile.name.clone()),
-            )
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            profile.name.clone(),
+            FontId::proportional(14.0),
+            pal.text,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0);
+        let galley = painter.layout_job(job);
+        let name_pos = Pos2::new(
+            rect.center().x - galley.size().x / 2.0,
+            avatar.bottom() + 12.0,
+        );
+        painter.galley(name_pos, galley, pal.text);
+
+        if response.clicked() {
+            self.launch_profile(index, ui.ctx());
+        }
     }
 }
 
-fn fade(pal: &Palette, left: bool) -> impl IntoElement {
-    let solid = Hsla::from(pal.surface);
-    let clear = Hsla { a: 0., ..solid };
-    let (from, to) = if left { (solid, clear) } else { (clear, solid) };
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .w(px(24.))
-        .map(|d| if left { d.left_0() } else { d.right_0() })
-        .bg(linear_gradient(
-            90.,
-            linear_color_stop(from, 0.),
-            linear_color_stop(to, 1.),
-        ))
+fn fade(ui: &egui::Ui, rect: Rect, color: Color32, left: bool) {
+    let x = if left { rect.left() } else { rect.right() - FADE_WIDTH };
+    let fade = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(FADE_WIDTH, rect.height()));
+    let (l, r) = if left {
+        (color, Color32::TRANSPARENT)
+    } else {
+        (Color32::TRANSPARENT, color)
+    };
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(fade.left_top(), l);
+    mesh.colored_vertex(fade.right_top(), r);
+    mesh.colored_vertex(fade.right_bottom(), r);
+    mesh.colored_vertex(fade.left_bottom(), l);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(Shape::mesh(mesh));
 }
 
-impl Render for App {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = palette(window.appearance());
-        let columns = Self::column_count(self.profiles.len());
-        let decorations = window.window_decorations();
-        let (rounding, shadow) = (px(WINDOW_ROUNDING), px(WINDOW_SHADOW));
-        window.set_client_inset(shadow);
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
 
-        let panel = div()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PANEL_PADDING))
-            .bg(pal.panel_bg)
-            .text_color(pal.text)
-            .child(self.header(&pal, cx))
-            .children(self.profiles.chunks(columns).enumerate().map(|(row, chunk)| {
-                div()
-                    .flex()
-                    .justify_center()
-                    .gap(px(GAP))
-                    .children(chunk.iter().enumerate().map(|(i, view)| {
-                        self.card(row * columns + i, view, &pal, cx)
-                    }))
-            }))
-            .children(
-                self.error
-                    .clone()
-                    .map(|err| div().text_sm().text_color(pal.error_text).child(err)),
-            );
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let pal = if self.dark { &DARK } else { &LIGHT };
 
-        div().size_full().map(|root| match decorations {
-            Decorations::Server => root.child(panel),
-            Decorations::Client { tiling } => root
-                .when(!tiling.top, |d| d.pt(shadow))
-                .when(!tiling.bottom, |d| d.pb(shadow))
-                .when(!tiling.left, |d| d.pl(shadow))
-                .when(!tiling.right, |d| d.pr(shadow))
-                .child(
-                    panel
-                        .border_color(pal.panel_border)
-                        .when(!(tiling.top || tiling.left), |d| d.rounded_tl(rounding))
-                        .when(!(tiling.top || tiling.right), |d| d.rounded_tr(rounding))
-                        .when(!(tiling.bottom || tiling.left), |d| d.rounded_bl(rounding))
-                        .when(!(tiling.bottom || tiling.right), |d| d.rounded_br(rounding))
-                        .when(!tiling.top, |d| d.border_t_1())
-                        .when(!tiling.bottom, |d| d.border_b_1())
-                        .when(!tiling.left, |d| d.border_l_1())
-                        .when(!tiling.right, |d| d.border_r_1())
-                        .when(!tiling.is_tiled(), |d| {
-                            d.shadow(vec![BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., 0.4))
-                                .blur_radius(shadow / 2.)])
-                        }),
-                ),
-        })
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        use egui::Key::*;
+        let keys = [Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
+        let digit = ctx.input(|i| (0..10).find(|&n| i.key_pressed(keys[n])));
+        if let Some(n) = digit {
+            self.launch_profile(if n == 0 { 9 } else { n - 1 }, ctx);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let panel = ui.max_rect();
+                let rounding = if cfg!(windows) { 0 } else { WINDOW_ROUNDING };
+                ui.painter().rect(
+                    panel,
+                    CornerRadius::same(rounding),
+                    pal.panel_bg,
+                    Stroke::new(1.0_f32, pal.panel_border),
+                    StrokeKind::Inside,
+                );
+
+                let inner = panel.shrink(PANEL_PADDING);
+                let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), HEADER_HEIGHT));
+                self.header(ui, header, pal);
+
+                let columns = Self::column_count(self.profiles.len());
+                let count = self.profiles.len();
+                for start in (0..count).step_by(columns) {
+                    let in_row = columns.min(count - start);
+                    let row_width = in_row as f32 * CARD_WIDTH + (in_row - 1) as f32 * GAP;
+                    let row = start / columns;
+                    let top = header.bottom() + GAP + row as f32 * (CARD_HEIGHT + GAP);
+                    for i in 0..in_row {
+                        let left = inner.center().x - row_width / 2.0 + i as f32 * (CARD_WIDTH + GAP);
+                        let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(CARD_WIDTH, CARD_HEIGHT));
+                        self.card(ui, rect, start + i, pal);
+                    }
+                }
+
+                if let Some(err) = &self.error {
+                    ui.painter().text(
+                        Pos2::new(inner.left(), panel.bottom() - PANEL_PADDING / 2.0),
+                        Align2::LEFT_CENTER,
+                        err,
+                        FontId::proportional(12.0),
+                        pal.error_text,
+                    );
+                }
+            });
     }
 }
 

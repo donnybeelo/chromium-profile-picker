@@ -10,14 +10,12 @@ pub(crate) mod process;
 pub(crate) mod profiles;
 #[cfg(target_os = "windows")]
 pub(crate) mod register;
+pub(crate) mod system;
 
 pub fn run() -> Result<()> {
     use std::env;
 
-    use gpui::{
-        px, size, AppContext, Bounds, WindowBackgroundAppearance, WindowBounds,
-        WindowDecorations, WindowOptions,
-    };
+    use eframe::egui;
 
     use crate::app::App;
     use crate::config::{load_browser_config, normalize_url};
@@ -52,37 +50,38 @@ pub fn run() -> Result<()> {
         std::process::exit(1);
     }
 
+    let system = std::thread::spawn(|| (system::ui_font(), system::prefers_dark()));
     let app_id = browser_config
         .wm_class
         .clone()
         .unwrap_or_else(|| "chromium-profile-picker".into());
     let count = profiles.len();
+    let app = App::new(url, profiles, browser_config);
+    let title = app.title.clone();
+    let size = [App::window_width(count), App::window_height(count)];
 
-    gpui_platform::application().run(move |cx: &mut gpui::App| {
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+    let viewport = egui::ViewportBuilder::default()
+        .with_app_id(app_id)
+        .with_title(&title)
+        .with_decorations(false)
+        .with_transparent(cfg!(not(target_os = "windows")))
+        .with_resizable(false)
+        .with_inner_size(size)
+        .with_min_inner_size(size)
+        .with_max_inner_size(size);
 
-        let window_size = size(px(App::window_width(count)), px(App::window_height(count)));
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, window_size, cx))),
-            titlebar: None,
-            window_decorations: Some(WindowDecorations::Client),
-            window_background: WindowBackgroundAppearance::Transparent,
-            app_id: Some(app_id),
-            is_resizable: false,
-            ..Default::default()
-        };
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
 
-        let opened = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| App::new(url, profiles, browser_config, window, cx))
-        });
-        cx.spawn(async move |cx| {
-            if let Err(err) = opened.await {
-                eprintln!("Error: could not open window: {err:#}");
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-    });
-
-    Ok(())
+    eframe::run_native(
+        &title,
+        options,
+        Box::new(move |cc| {
+            let (font, prefers_dark) = system.join().unwrap_or((None, None));
+            Ok(Box::new(app.into_running(cc, font, prefers_dark)))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("failed to start GUI: {err}"))
 }
