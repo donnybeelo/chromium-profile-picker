@@ -176,6 +176,7 @@ impl App {
         let text_rect = rect.shrink2(Vec2::new(16.0, 0.0));
         let output = ui
             .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                ui.visuals_mut().clip_rect_margin = 0.0;
                 egui::ScrollArea::horizontal()
                     .id_salt("url")
                     .auto_shrink([false; 2])
